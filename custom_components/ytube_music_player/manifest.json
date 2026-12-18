@@ -13,9 +13,11 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/KoljaWindeler/ytube_music_player/issues",
   "requirements": [
-    "ytmusicapi==1.12.2",
-    "pytubefix>=10.7.2",
+    "ytmusicapi==1.12.4",
+    "pytubefix>=11.4.0",
+    "yt-dlp[default]>=2026.12.6",
+    "nodejs-wheel-binaries>=24.11.1",
     "integrationhelper==0.2.2"
   ],
-  "version": "20260816.01"
+  "version": "20261218.10"
 }

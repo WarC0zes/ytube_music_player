@@ -1,11 +1,15 @@
 
 # Attempting to support yTube Music in Home Assistant #
 import logging
+import shutil
+import sys
+import subprocess
 import random
 import os.path
 import datetime
 from urllib.request import urlopen, Request
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse, parse_qs
+import traceback
 import requests
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -21,6 +25,10 @@ from homeassistant.const import ATTR_ENTITY_ID, ATTR_FRIENDLY_NAME
 import homeassistant.components.media_player as media_player
 
 from pytubefix import YouTube # to generate cipher
+try:
+	import yt_dlp
+except ImportError: # yt-dlp is optional at import time, pytubefix stays as fallback
+	yt_dlp = None
 from pytubefix import request # to generate cipher
 from pytubefix import extract # to generate cipher
 
@@ -39,6 +47,146 @@ from .const import *
 import pytubefix, re
 
 _LOGGER = logging.getLogger(__name__)
+_YTDLP_VERSION = getattr(getattr(yt_dlp, "version", None), "__version__", None) if yt_dlp else None
+_LOGGER.debug("media_player.py loaded, build 20261218.10, yt-dlp version: %s", _YTDLP_VERSION)
+try:
+	# YouTube shut the android_vr client down on 2026-08-17: older yt-dlp releases still use it and get 403
+	if _YTDLP_VERSION and tuple(int(x) for x in _YTDLP_VERSION.split(".")[:3]) < (2026, 8, 19):
+		_LOGGER.warning("yt-dlp %s is too old (needs 2026.8.19 or newer), downloads will fail with HTTP 403", _YTDLP_VERSION)
+except (ValueError, TypeError):
+	pass
+
+
+def _download_with_ranges(url, headers, path, chunk=4 * 1024 * 1024, timeout=60):
+	"""Fallback downloader for googlevideo urls, using Range requests.
+	Writes to a temp file and only replaces the target when the download is complete."""
+	hdrs = {k: v for k, v in (headers or {}).items() if k.lower() not in ('range', 'accept-encoding')}
+	if not any(k.lower() == 'user-agent' for k in hdrs):
+		hdrs['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
+	tmp_path = path + ".tmp"
+	start = 0
+	total = None
+	try:
+		with open(tmp_path, 'wb') as out:
+			while total is None or start < total:
+				end = start + chunk - 1
+				if total is not None:
+					end = min(end, total - 1)
+				req = Request(url, headers={**hdrs, 'Range': 'bytes=%d-%d' % (start, end)})
+				with urlopen(req, timeout=timeout) as resp:
+					data = resp.read()
+					content_range = resp.headers.get('Content-Range')
+					if content_range is None and start == 0:
+						# the server ignored the Range header and sent everything
+						out.write(data)
+						start = len(data)
+						break
+					if content_range and '/' in content_range:
+						tail = content_range.rsplit('/', 1)[1].strip()
+						if tail.isdigit():
+							total = int(tail)
+				out.write(data)
+				start += len(data)
+				if len(data) == 0 or (total is None and len(data) < chunk):
+					break
+		os.replace(tmp_path, path)
+	except BaseException:
+		try:
+			os.remove(tmp_path)
+		except OSError:
+			pass
+		raise
+	return start
+
+
+_NODE_INFO = {}
+
+
+def _js_runtime_opts():
+	"""yt-dlp needs a JavaScript runtime to solve YouTube's challenges. HAOS has none, so we use the
+	Node.js binary shipped by the 'nodejs-wheel-binaries' pip package (listed in manifest.json)."""
+	if 'opts' in _NODE_INFO:
+		return _NODE_INFO['opts']
+	opts = {}
+	try:
+		import nodejs_wheel
+		node_path = os.path.join(os.path.dirname(nodejs_wheel.__file__), 'bin', 'node')
+		if os.path.exists(node_path) and not os.access(node_path, os.X_OK):
+			os.chmod(node_path, 0o755)
+		res = subprocess.run([node_path, '--version'], capture_output=True, text=True, timeout=15)
+		if res.returncode == 0:
+			opts = {'node': {'path': node_path}}
+			_LOGGER.debug("JavaScript runtime for yt-dlp: node %s (%s)", res.stdout.strip(), node_path)
+		else:
+			_LOGGER.warning("yt-dlp JavaScript runtime: node found but not usable: %s", (res.stderr or res.stdout).strip()[:200])
+	except Exception as err:
+		_LOGGER.warning("no JavaScript runtime for yt-dlp (%s: %s), YouTube downloads will probably fail", type(err).__name__, str(err)[:200])
+	_NODE_INFO['opts'] = opts
+	return opts
+
+
+class _YtdlpCapture:
+	"""Collect yt-dlp warnings/errors so they can be shown in the HA log."""
+	def __init__(self):
+		self.messages = []
+	def debug(self, msg):
+		pass
+	def info(self, msg):
+		pass
+	def warning(self, msg):
+		self.messages.append(str(msg))
+	def error(self, msg):
+		self.messages.append(str(msg))
+
+
+# youtube player clients tried one after the other, None = yt-dlp default
+YTDLP_CLIENTS = [None, 'web_safari', 'tv', 'mweb']
+
+
+def _download_with_ytdlp(video_id, path):
+	"""Let yt-dlp itself download the track (it knows how to talk to googlevideo).
+	If one youtube client is refused (HTTP 403), the next one is tried."""
+	if yt_dlp is None:
+		raise RuntimeError("yt-dlp is not installed")
+	tmp_path = path + ".tmp"
+	failures = []
+	for client in YTDLP_CLIENTS:
+		capture = _YtdlpCapture()
+		opts = {
+			'quiet': True,
+			'no_warnings': True,
+			'noprogress': True,
+			'noplaylist': True,
+			'format': 'bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio[ext=m4a]/bestaudio',
+			'outtmpl': tmp_path,
+			'overwrites': True,
+			'nopart': True,
+			'retries': 1,
+			'socket_timeout': 20,
+			'logger': capture,
+			'js_runtimes': _js_runtime_opts() or {'deno': {}},
+		}
+		if client is not None:
+			opts['extractor_args'] = {'youtube': {'player_client': [client]}}
+		label = client or "default"
+		try:
+			with yt_dlp.YoutubeDL(opts) as ydl:
+				ydl.download(["https://www.youtube.com/watch?v=" + video_id])
+			size = os.path.getsize(tmp_path)
+			if size == 0:
+				raise RuntimeError("empty file")
+			os.replace(tmp_path, path)
+			_LOGGER.debug("yt-dlp client '%s' worked (%d bytes)", label, size)
+			return size
+		except Exception as err:
+			try:
+				os.remove(tmp_path)
+			except OSError:
+				pass
+			detail = " | ".join(capture.messages)[-400:] or str(err)[:200]
+			_LOGGER.debug("yt-dlp client '%s' failed: %s", label, detail)
+			failures.append(label + ": " + detail[:160])
+	raise RuntimeError("yt-dlp failed with all clients: " + " | ".join(failures))
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
@@ -233,6 +381,22 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		else:
 			hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, self.async_startup)
 
+
+	# extra diagnostics, only visible with debug logging
+	def diag(self, msg):
+		_LOGGER.debug("%s", msg)
+
+	def diag_url(self, label, url):
+		try:
+			if(not url):
+				self.diag(label + ": no url")
+				return
+			u = urlparse(url)
+			q = parse_qs(u.query)
+			g = lambda k: (q.get(k) or ['-'])[0]
+			self.diag(label + ": host=" + u.netloc + " itag=" + g('itag') + " mime=" + g('mime') + " client=" + g('c') + " sabr=" + g('sabr') + " path=" + u.path[:40])
+		except Exception as err:
+			self.diag(label + ": (could not parse url) " + str(err))
 
 	# user had difficulties during the debug message on, so we'll provide a workaroud to post debug as errors
 	def log_me(self, type, msg):
@@ -717,7 +881,7 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		embed_url = "https://www.youtube.com/embed/" + videoId
 		# this is why we need pytubefix as include 
 		embed_html = await self.hass.async_add_executor_job(request.get, embed_url)
-		js_url = extract.js_url(embed_html)
+		js_url = extract.js_url(embed_html).replace("/player_embed_tcl.vflset/", "/player_ias.vflset/")
 		self._js = await self.hass.async_add_executor_job(request.get, js_url)
 		self._cipher = pytubefix.cipher.Cipher(js=self._js, js_url=js_url)
 		# this is why we need pytubefix as include 
@@ -1180,7 +1344,8 @@ class yTubeMusicComponent(MediaPlayerEntity):
 							self.log_me('debug', "- Failed to get_playlist count for playlist ID '" + str(playlist['playlistId']) + "' setting it to 25")
 						else:
 							self.log_me('debug', "- Failed to get_playlist, no playlist ID")
-						self.exc()
+						# expected for auto generated mixes (RDEM...), the full error is only logged with debug logging
+						_LOGGER.debug("get_playlist failed: %s", traceback.format_exc())
 						self._playlists[idx]['count'] = 25
 				playlists_to_extra[playlist['title']] = playlist['playlistId']
 
@@ -1275,6 +1440,7 @@ class yTubeMusicComponent(MediaPlayerEntity):
 
 	async def async_get_track(self, event=None, retry=3, auto_advance=False, keep_track_no=True):
 		self.log_me('debug', "[S] async_get_track")
+		self.diag("async_get_track called (retry=" + str(retry) + ", auto_advance=" + str(auto_advance) + ")")
 		# Get a track and play it from the track_queue.
 		# grab next track from prefetched lis
 		_track = None
@@ -1351,28 +1517,63 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		self._track_album_id = info['track_album_id']
 		self.async_schedule_update_ha_state()
 
-		# Get the stream URL and play on media_player
-		_url = await self.async_get_url(_track['videoId'])
-		if(_url == ""):
-			if retry < 1:
-				self.log_me('debug', "- get track failed to return URL, turning off")
-				await self.async_turn_off_media_player()
-				return
-			else:
-				_LOGGER.error("- Retry with: (%i)", retry)
-			return await self.async_get_track(retry=retry - 1, auto_advance=auto_advance, keep_track_no=keep_track_no)
+		# proxy playback (needed for speakers that cannot read the youtube urls, e.g. google nest, sonos):
+		# the track is downloaded by yt-dlp straight into proxy_path, without resolving the stream url first
+		_proxy_active = (self._proxy_url not in ("", " ") and self._proxy_path not in ("", " "))
+		_proxy_done = False
+		_ytdlp_failed = False
+		_url = ""
+		_proxy_file_path = os.path.join(self._proxy_path, PROXY_FILENAME) if _proxy_active else ""
+		_video_id = _track['videoId']
+		self.diag("proxy_path='" + str(self._proxy_path) + "' proxy_url='" + str(self._proxy_url) + "'")
 
-		# proxy playback, needed e.g. for sonos
+		def _proxied_url():
+			if(self._proxy_url.endswith('/')):
+				self._proxy_url = self._proxy_url[:-1]
+			# the query string avoids that the speaker plays a cached copy of the previous track
+			return self._proxy_url + "/" + PROXY_FILENAME + "?v=" + str(int(datetime.datetime.now().timestamp()))
+
+		if(_proxy_active and yt_dlp is not None):
+			p1 = datetime.datetime.now()
+			try:
+				_size = await self.hass.async_add_executor_job(_download_with_ytdlp, _video_id, _proxy_file_path)
+				self.diag("proxy file written by yt-dlp: " + str(_size) + " bytes")
+				_url = _proxied_url()
+				_proxy_done = True
+				t = (datetime.datetime.now() - p1).total_seconds()
+				self.log_me('debug', "- proxy loading time: " + str(t) + " sec")
+			except Exception as err:
+				_ytdlp_failed = True
+				_LOGGER.warning("yt-dlp download failed (%s: %s), falling back to the url method", type(err).__name__, str(err)[:600])
+
+		# Get the stream URL and play on media_player
+		if(not _proxy_done):
+			_url = await self.async_get_url(_track['videoId'])
+			if(_url == ""):
+				if retry < 1:
+					self.log_me('debug', "- get track failed to return URL, turning off")
+					await self.async_turn_off_media_player()
+					return
+				else:
+					_LOGGER.error("- Retry with: (%i)", retry)
+				return await self.async_get_track(retry=retry - 1, auto_advance=auto_advance, keep_track_no=keep_track_no)
+
+		# proxy fallback: download the resolved url ourselves
 		try:
-			if(self._proxy_url != "" and self._proxy_path != "" and self._proxy_url != " " and self._proxy_path != " "):
+			if(_proxy_active and not _proxy_done):
 				p1 = datetime.datetime.now()
-				_proxy_url = await self.hass.async_add_executor_job(lambda:  urlopen(Request(_url, headers={'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_9_3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/35.0.1916.47 Safari/537.36'})))
-				_proxy_file = open(os.path.join(self._proxy_path, PROXY_FILENAME), 'wb')
-				_proxy_url_content = await self.hass.async_add_executor_job(_proxy_url.read)
-				await self.hass.async_add_executor_job(_proxy_file.write, _proxy_url_content)
-				if(self._proxy_url.endswith('/')):
-					self._proxy_url = self._proxy_url[:-1]
-				_url = self._proxy_url + "/" + PROXY_FILENAME
+				_src_url = _url
+				_src_headers = self._stream_headers if getattr(self, '_stream_headers_url', None) == _src_url else {}
+				def _download_to_proxy():
+					if(not _ytdlp_failed):
+						try:
+							return "yt-dlp", _download_with_ytdlp(_video_id, _proxy_file_path)
+						except Exception as err:
+							_LOGGER.warning("yt-dlp download failed (%s: %s), trying ranged download of the url", type(err).__name__, str(err)[:600])
+					return "ranged", _download_with_ranges(_src_url, _src_headers, _proxy_file_path)
+				_method, _size = await self.hass.async_add_executor_job(_download_to_proxy)
+				self.diag("proxy file written by " + _method + ": " + str(_size) + " bytes")
+				_url = _proxied_url()
 				t = (datetime.datetime.now() - p1).total_seconds()
 				self.log_me('debug', "- proxy loading time: " + str(t) + " sec")
 		except:
@@ -1403,6 +1604,7 @@ class yTubeMusicComponent(MediaPlayerEntity):
 				}
 			}
 		}
+		self.diag("forwarding to " + str(self._remote_player) + ": " + str(_url)[:120])
 		self.log_me('debug', "- forwarding url to player " + str(self._remote_player))
 		await self.hass.services.async_call(DOMAIN_MP, SERVICE_PLAY_MEDIA, data)
 
@@ -1436,28 +1638,72 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		if(videoId is None):
 			self.log_me('debug', "videoId was None")
 			return ""
-		_url = await self.async_get_url_pytube(videoId)
+		# 1st choice: yt-dlp (most actively maintained extractor), 2nd: pytubefix
+		_url = await self.async_get_url_ytdlp(videoId)
+		if(_url == ""):
+			_url = await self.async_get_url_pytube(videoId)
 
 		if(_url == ""):
 			_url = await self.async_get_url_self(videoId,retry)
-		
+
 		# check url
 		if(_url != ""):
 			status_code = await self.async_probe_stream_url(_url)
 			if(status_code == 403 or status_code == 410):
-				self.log_me('error', "- stream url returned " + str(status_code) + " status code, attempt "+str(retry)+"/60")
+				self.log_me('error', "- stream url returned " + str(status_code) + " status code, attempt "+str(60-retry+1)+"/4")
 				_url = ""
 
-				if(retry>0):
+				if(retry>57): # max. 3 re-login attempts instead of 60
 					self._api = None
 					self.log_me('debug', "- relogin to fresh cookie and try again")
 					await self.async_check_api() 
 					return await self.async_get_url(videoId, retry-1)
 				else:
-					self.log_me('debug', "- giving up, maybe pyTube can help")
+					self.log_me('error', "- giving up, no playable stream url")
 					_url = ""
 
+		self.diag_url("async_get_url result", _url)
 		self.log_me('debug', "[E] async_get_url")
+		return _url
+
+	async def async_get_url_ytdlp(self, videoId=None):
+		self.log_me('debug', "[S] async_get_url_ytdlp")
+		_url = ""
+		if(yt_dlp is None):
+			self.log_me('debug', "- yt-dlp not installed, skipping")
+			return ""
+
+		def _extract():
+			opts = {
+				'quiet': True,
+				'no_warnings': True,
+				'noplaylist': True,
+				'skip_download': True,
+				# direct https audio only (no HLS/DASH, no SABR). AAC/m4a first: cast devices (Nest, Chromecast) fail on webm/opus
+				'format': 'bestaudio[ext=m4a][protocol=https]/bestaudio[acodec^=mp4a][protocol=https]/bestaudio[protocol=https]/bestaudio',
+				'socket_timeout': 15,
+				'js_runtimes': _js_runtime_opts() or {'deno': {}},
+			}
+			with yt_dlp.YoutubeDL(opts) as ydl:
+				info = ydl.extract_info("https://www.youtube.com/watch?v=" + videoId, download=False)
+				if not info:
+					return "", {}
+				return info.get('url', ""), dict(info.get('http_headers') or {})
+
+		try:
+			_url, _headers = await self.hass.async_add_executor_job(_extract)
+			self._stream_headers = _headers
+			self._stream_headers_url = _url
+		except Exception as err:
+			self.log_me('debug', "- yt-dlp failed: " + str(err))
+			_url = ""
+		if(_url != "" and "sabr=1" in _url):
+			self.log_me('debug', "- yt-dlp returned a SABR-only url, ignoring")
+			_url = ""
+		self.diag_url("yt-dlp", _url)
+		if(_url != ""):
+			self.log_me('debug', "- got playable url from yt-dlp")
+		self.log_me('debug', "[E] async_get_url_ytdlp")
 		return _url
 
 	async def async_probe_stream_url(self, _url):
@@ -1615,7 +1861,12 @@ class yTubeMusicComponent(MediaPlayerEntity):
 				streams = await self.hass.async_add_executor_job(lambda: streamingData.streams)
 				streams_audio = streams.filter(only_audio=True)
 				if(len(streams_audio) > 0):
-					_url = streams_audio.order_by('abr').last().url
+					# prefer AAC (audio/mp4): cast devices fail on webm/opus
+					streams_mp4 = streams_audio.filter(mime_type='audio/mp4')
+					if(len(streams_mp4) > 0):
+						_url = streams_mp4.order_by('abr').last().url
+					else:
+						_url = streams_audio.order_by('abr').last().url
 				else:
 					_url = streams.order_by('abr').last().url
 			except Exception as err:
@@ -2169,18 +2420,14 @@ class yTubeMusicComponent(MediaPlayerEntity):
 
 
 	def exc(self, resp="self"):
-		# Print nicely formated exception.
-		_LOGGER.error("\n\n == == == == == == = ytube_music_player Integration Error == == == == == == == == ")
-		if(resp == "self"):
-			_LOGGER.error("unfortunately we hit an error, please open a ticket at")
-			_LOGGER.error("https://github.com/KoljaWindeler/ytube_music_player/issues")
-		else:
-			_LOGGER.error("unfortunately we hit an error in the sub api, please open a ticket at")
-			_LOGGER.error("https://github.com/sigma67/ytmusicapi/issues")
-		_LOGGER.error("and paste the following output:\n")
-		_LOGGER.error(traceback.format_exc())
-		_LOGGER.error("\nthanks, Kolja")
-		_LOGGER.error(" == == == == == == = ytube_music_player Integration Error == == == == == == == == \n\n")
+		# Report the current exception in one line, the full traceback is only written with debug logging
+		exc_type, exc_value, _tb = sys.exc_info()
+		source = "ytube_music_player" if resp == "self" else "ytmusicapi"
+		if(exc_type is None):
+			_LOGGER.error("%s: unknown error", source)
+			return
+		_LOGGER.error("%s: %s: %s (enable debug logging for the full traceback)", source, exc_type.__name__, str(exc_value)[:300])
+		_LOGGER.debug("%s", traceback.format_exc())
 
 
 	async def async_browse_media(self, media_content_type=None, media_content_id=None):

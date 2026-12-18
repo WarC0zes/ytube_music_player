@@ -2,6 +2,7 @@
 import logging
 from homeassistant.components.select import SelectEntity
 from homeassistant.exceptions import NoEntitySpecifiedError
+from homeassistant.helpers.restore_state import RestoreEntity
 from . import DOMAIN
 from .const import *
 
@@ -23,7 +24,7 @@ async def async_setup_entry(hass, config, async_add_entities):
 			entities.append(entity)
 	async_add_entities(entities, update_before_add=True)
 
-class yTubeMusicSelectEntity(SelectEntity):
+class yTubeMusicSelectEntity(SelectEntity, RestoreEntity):
 	def __init__(self, hass, config):
 		self.hass = hass
 		self._device_id = config.entry_id
@@ -57,6 +58,20 @@ class yTubeMusicPlaylistSelect(yTubeMusicSelectEntity):
 		self.hass.data[DOMAIN][self._device_id]['select_playlists'] = self
 		self._attr_options = ["loading"]
 		self._attr_current_option = None
+		self._restored_option = None  # playlist that was selected before the restart
+
+	async def async_added_to_hass(self):
+		await super().async_added_to_hass()
+		last_state = await self.async_get_last_state()
+		if last_state is not None and last_state.state not in ("unknown", "unavailable", "loading"):
+			self._restored_option = last_state.state
+			self._restore_if_possible()
+
+	def _restore_if_possible(self):
+		# the playlists are only known after the login, so this is tried again after every update
+		if self._attr_current_option is None and self._restored_option in (self._attr_options or []):
+			self._attr_current_option = self._restored_option
+			_LOGGER.debug("Restored playlist selection: %s", self._restored_option)
 
 	async def async_update(self):
 		# update select
@@ -65,6 +80,7 @@ class yTubeMusicPlaylistSelect(yTubeMusicSelectEntity):
 			self._attr_options = list(self.hass.data[DOMAIN][self._device_id]['playlists'].keys())
 		except:
 			pass
+		self._restore_if_possible()
 		try:
 			self.async_schedule_update_ha_state()
 		except NoEntitySpecifiedError:
