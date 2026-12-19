@@ -1,5 +1,5 @@
 # yTube Music Player
-[![Home Assistant Marketplace][marketplacebadge]][marketplace]
+![Home Assistant Marketplace][marketplacebadge]][marketplace]
 
 ![mini-media-player](./media_player_with_buttons.png)
 
