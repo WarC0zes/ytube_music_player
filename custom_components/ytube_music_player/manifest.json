@@ -15,9 +15,9 @@
   "requirements": [
     "ytmusicapi==1.12.4",
     "pytubefix>=11.4.0",
-    "yt-dlp[default]>=2026.12.6",
+    "yt-dlp[default]>=2026.12.12",
     "nodejs-wheel-binaries>=24.11.1",
     "integrationhelper==0.2.2"
   ],
-  "version": "20261218.11"
+  "version": "20261219.01"
 }
