@@ -1,8 +1,10 @@
 """Provide the initial setup."""
 import logging
+import homeassistant.helpers.config_validation as cv
 from .const import *
 
 _LOGGER = logging.getLogger(__name__)
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass, config):
