@@ -1,5 +1,5 @@
 # yTube Music Player
-[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=WarC0zes&repository=ytube_music_player&category=integration)
+[![Home Assistant Marketplace](https://img.shields.io/badge/Home%20Assistant-Marketplace-blue.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=WarC0zes&repository=ytube_music_player&category=integration)
 
 ![mini-media-player](./media_player_with_buttons.png)
 
