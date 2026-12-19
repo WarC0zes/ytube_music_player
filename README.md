@@ -1,5 +1,5 @@
 # yTube Music Player
-[![hacs_badge](https://img.shields.io/badge/HACS-Default-orange.svg?style=for-the-badge)](https://github.com/hacs/integration)
+[![Home Assistant Marketplace][marketplacebadge]][marketplace]
 
 ![mini-media-player](./media_player_with_buttons.png)
 
