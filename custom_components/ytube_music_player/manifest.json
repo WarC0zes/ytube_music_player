@@ -1,6 +1,7 @@
 {
   "domain": "ytube_music_player",
   "name": "YouTube Music Player",
+  "categories": ["media_entertainment.music_radio_services"],
   "codeowners": [
     "@WarC0zes"
   ],
