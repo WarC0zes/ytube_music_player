@@ -1,5 +1,6 @@
 
 # Attempting to support yTube Music in Home Assistant #
+import asyncio
 import logging
 import shutil
 import sys
@@ -48,7 +49,7 @@ import pytubefix, re
 
 _LOGGER = logging.getLogger(__name__)
 _YTDLP_VERSION = getattr(getattr(yt_dlp, "version", None), "__version__", None) if yt_dlp else None
-_LOGGER.debug("media_player.py loaded, build 20261218.10, yt-dlp version: %s", _YTDLP_VERSION)
+_LOGGER.debug("media_player.py loaded, build 20261218.11, yt-dlp version: %s", _YTDLP_VERSION)
 try:
 	# YouTube shut the android_vr client down on 2026-08-17: older yt-dlp releases still use it and get 403
 	if _YTDLP_VERSION and tuple(int(x) for x in _YTDLP_VERSION.split(".")[:3]) < (2026, 8, 19):
@@ -99,6 +100,14 @@ def _download_with_ranges(url, headers, path, chunk=4 * 1024 * 1024, timeout=60)
 	return start
 
 
+class _TrackSuperseded(Exception):
+	"""A newer next/previous request replaced this one, the track is not needed anymore."""
+
+
+# wait a moment after next/previous, so that several quick presses only play the last selected track
+NEXT_TRACK_DEBOUNCE = 1.2
+
+
 _NODE_INFO = {}
 
 
@@ -143,14 +152,21 @@ class _YtdlpCapture:
 YTDLP_CLIENTS = [None, 'web_safari', 'tv', 'mweb']
 
 
-def _download_with_ytdlp(video_id, path):
+def _download_with_ytdlp(video_id, path, should_cancel=None):
 	"""Let yt-dlp itself download the track (it knows how to talk to googlevideo).
 	If one youtube client is refused (HTTP 403), the next one is tried."""
 	if yt_dlp is None:
 		raise RuntimeError("yt-dlp is not installed")
 	tmp_path = path + ".tmp"
 	failures = []
+
+	def _cancel_hook(_status):
+		if should_cancel is not None and should_cancel():
+			raise yt_dlp.utils.DownloadCancelled("superseded")
+
 	for client in YTDLP_CLIENTS:
+		if should_cancel is not None and should_cancel():
+			raise _TrackSuperseded()
 		capture = _YtdlpCapture()
 		opts = {
 			'quiet': True,
@@ -164,6 +180,7 @@ def _download_with_ytdlp(video_id, path):
 			'retries': 1,
 			'socket_timeout': 20,
 			'logger': capture,
+			'progress_hooks': [_cancel_hook],
 			'js_runtimes': _js_runtime_opts() or {'deno': {}},
 		}
 		if client is not None:
@@ -178,6 +195,12 @@ def _download_with_ytdlp(video_id, path):
 			os.replace(tmp_path, path)
 			_LOGGER.debug("yt-dlp client '%s' worked (%d bytes)", label, size)
 			return size
+		except yt_dlp.utils.DownloadCancelled:
+			try:
+				os.remove(tmp_path)
+			except OSError:
+				pass
+			raise _TrackSuperseded()
 		except Exception as err:
 			try:
 				os.remove(tmp_path)
@@ -299,6 +322,8 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		self._attributes['_media_type'] = None
 		self._attributes['_media_id'] = None
 		self._next_track_no = 0
+		self._track_req_id = 0  # increased by every track request, older requests give up
+		self._proxy_lock = asyncio.Lock()  # only one download into the proxy file at a time
 		self._allow_next = False
 		self._last_auto_advance = datetime.datetime.now()
 		self._started_by = None
@@ -1438,7 +1463,22 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		else:
 			await self.async_get_track()
 
-	async def async_get_track(self, event=None, retry=3, auto_advance=False, keep_track_no=True):
+	async def _run_proxy_job(self, req, func, *args):
+		# runs a download in the executor, but only one at a time and only if the request is still the newest
+		async with self._proxy_lock:
+			if req != self._track_req_id:
+				raise _TrackSuperseded()
+			return await self.hass.async_add_executor_job(func, *args)
+
+	async def async_get_track(self, event=None, retry=3, auto_advance=False, keep_track_no=True, _req=None, debounce=False):
+		if _req is None:
+			self._track_req_id += 1
+			_req = self._track_req_id
+			if debounce:
+				await asyncio.sleep(NEXT_TRACK_DEBOUNCE)
+				if _req != self._track_req_id:
+					self.log_me('debug', "- a newer next/previous request replaced this one")
+					return
 		self.log_me('debug', "[S] async_get_track")
 		self.diag("async_get_track called (retry=" + str(retry) + ", auto_advance=" + str(auto_advance) + ")")
 		# Get a track and play it from the track_queue.
@@ -1494,7 +1534,7 @@ class yTubeMusicComponent(MediaPlayerEntity):
 			if retry < 1:
 				await self.async_turn_off_media_player()
 				return
-			return await self.async_get_track(retry=retry - 1, auto_advance=auto_advance, keep_track_no=keep_track_no)
+			return await self.async_get_track(retry=retry - 1, auto_advance=auto_advance, keep_track_no=keep_track_no, _req=_req)
 
 		# updates attributes
 		self._attributes['current_track'] = self._next_track_no
@@ -1536,12 +1576,15 @@ class yTubeMusicComponent(MediaPlayerEntity):
 		if(_proxy_active and yt_dlp is not None):
 			p1 = datetime.datetime.now()
 			try:
-				_size = await self.hass.async_add_executor_job(_download_with_ytdlp, _video_id, _proxy_file_path)
+				_size = await self._run_proxy_job(_req, _download_with_ytdlp, _video_id, _proxy_file_path, lambda: _req != self._track_req_id)
 				self.diag("proxy file written by yt-dlp: " + str(_size) + " bytes")
 				_url = _proxied_url()
 				_proxy_done = True
 				t = (datetime.datetime.now() - p1).total_seconds()
 				self.log_me('debug', "- proxy loading time: " + str(t) + " sec")
+			except _TrackSuperseded:
+				self.log_me('debug', "- track request superseded, download dropped")
+				return
 			except Exception as err:
 				_ytdlp_failed = True
 				_LOGGER.warning("yt-dlp download failed (%s: %s), falling back to the url method", type(err).__name__, str(err)[:600])
@@ -1556,7 +1599,7 @@ class yTubeMusicComponent(MediaPlayerEntity):
 					return
 				else:
 					_LOGGER.error("- Retry with: (%i)", retry)
-				return await self.async_get_track(retry=retry - 1, auto_advance=auto_advance, keep_track_no=keep_track_no)
+				return await self.async_get_track(retry=retry - 1, auto_advance=auto_advance, keep_track_no=keep_track_no, _req=_req)
 
 		# proxy fallback: download the resolved url ourselves
 		try:
@@ -1567,19 +1610,28 @@ class yTubeMusicComponent(MediaPlayerEntity):
 				def _download_to_proxy():
 					if(not _ytdlp_failed):
 						try:
-							return "yt-dlp", _download_with_ytdlp(_video_id, _proxy_file_path)
+							return "yt-dlp", _download_with_ytdlp(_video_id, _proxy_file_path, lambda: _req != self._track_req_id)
+						except _TrackSuperseded:
+							raise
 						except Exception as err:
 							_LOGGER.warning("yt-dlp download failed (%s: %s), trying ranged download of the url", type(err).__name__, str(err)[:600])
 					return "ranged", _download_with_ranges(_src_url, _src_headers, _proxy_file_path)
-				_method, _size = await self.hass.async_add_executor_job(_download_to_proxy)
+				_method, _size = await self._run_proxy_job(_req, _download_to_proxy)
 				self.diag("proxy file written by " + _method + ": " + str(_size) + " bytes")
 				_url = _proxied_url()
 				t = (datetime.datetime.now() - p1).total_seconds()
 				self.log_me('debug', "- proxy loading time: " + str(t) + " sec")
+		except _TrackSuperseded:
+			self.log_me('debug', "- track request superseded, download dropped")
+			return
 		except:
 			_LOGGER.error("The proxy method hit an error, turning off")
 			self.exc()
 			await self.async_turn_off_media_player()
+			return
+
+		if _req != self._track_req_id:
+			self.log_me('debug', "- a newer track request exists, not playing this one")
 			return
 
 		# start playback
@@ -2068,10 +2120,10 @@ class yTubeMusicComponent(MediaPlayerEntity):
 			self._allow_next = False
 			self._ignore_next_remote_pause_state = True	# RobinR1, OwnTone compatibility
 			if self.shuffle:
-				await self.async_get_track(keep_track_no=False)
+				await self.async_get_track(keep_track_no=False, debounce=True)
 			else:
 				self._next_track_no = max(self._next_track_no - 1, 0)
-				await self.async_get_track()
+				await self.async_get_track(debounce=True)
 
 	async def async_media_next_track(self, **kwargs):
 		# Send next track command.
@@ -2079,12 +2131,12 @@ class yTubeMusicComponent(MediaPlayerEntity):
 			self._allow_next = False
 			self._ignore_next_remote_pause_state = True	# RobinR1, OwnTone compatibility
 			if self.shuffle:
-				await self.async_get_track(keep_track_no=False)
+				await self.async_get_track(keep_track_no=False, debounce=True)
 			else:
 				self._next_track_no = self._next_track_no + 1
 				if self._next_track_no >= len(self._tracks):
 					self._next_track_no = 0
-				await self.async_get_track()
+				await self.async_get_track(debounce=True)
 
 	async def async_media_stop(self, **kwargs):
 		# Send stop command.
