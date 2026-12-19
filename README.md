@@ -19,11 +19,6 @@ This integration will show up in homeassistant as media_player + (optional) sens
 - Keeps auto_playing as long as it is turned on
 - On the fly change of the remove_player (playlist will stay the same, and position in track will be submitted to next player)
 
-# Support
-If you like what I've done and you want to help: buy me a coffee/beer. Thanks! 
-
-[![Beer](beers.png)](https://www.buymeacoffee.com/KoljaWindeler)
-
 # Overview / Step - by - step guide
 
 1. Initial setup: [Videotutorial](https://www.youtube.com/watch?v=_UQv7fc3h5s)
@@ -41,11 +36,9 @@ if you find a bug, or want some extra informations
 
 6. (debug) enable [debug info](#debug-information)
 
-## Installation via HACS
+## Installation via Marketplace
 
-Please install this custom component via [HACS](https://hacs.xyz/docs/installation/prerequisites).
-
-Once you've installed HACS follow this [Guide](https://codingcyclist.medium.com/how-to-install-any-custom-component-from-github-in-less-than-5-minutes-ad84e6dc56ff) and install the yTube_music_player from the default HACS repository.
+open Settings → Marketplace and add this repository as a custom repository
 
 # Setup
 Go to Settings -> Devices -> "Add integration" -> "YouTube Music Player"
