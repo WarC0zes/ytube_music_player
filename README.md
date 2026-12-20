@@ -40,6 +40,20 @@ if you find a bug, or want some extra informations
 
 open Settings → Marketplace and add this repository as a custom repository
 
+## Requirements
+
+The integration installs these Python packages by itself at the first start (which therefore takes longer): `ytmusicapi`, `pytubefix`, `yt-dlp[default]` and `nodejs-wheel-binaries`.
+
+- **`yt-dlp`** gets the audio address from YouTube. YouTube changes its rules regularly, so an old version ends in `HTTP Error 403`. The minimum version is set in `manifest.json`.
+- **Node.js** is needed by `yt-dlp` to solve YouTube's JavaScript challenges. Home Assistant OS has none, so it is provided by the `nodejs-wheel-binaries` package (works on HAOS / Alpine, including aarch64).
+
+### Troubleshooting
+- **`HTTP Error 403` in the log**: `yt-dlp` is too old. Raise the version in `manifest.json` (`"yt-dlp[default]>=…"`, use a version that exists on PyPI), publish/install the update and restart Home Assistant.
+- **`Failed to cast media`**: the speaker refuses the YouTube address. Use the proxy (see below).
+- **A track takes about 10 s to start** after changing the song: this is the time `yt-dlp` and Node.js need to get the audio address on a Raspberry Pi 4.
+- **Error messages**: they are written on one line in the log. Enable debug logging (`logger.set_level` for `custom_components.ytube_music_player.media_player`) for the full details.
+
+
 # Setup
 Go to Settings -> Devices -> "Add integration" -> "YouTube Music Player"
    If the integration didn't show up in the list please REFRESH the page
@@ -273,24 +287,22 @@ sequence:
 
 ## Proxy
 
-Some media_players have issues playing the forwarded streams from YTube music player. E.g. Playback on Sonos speakers returns a "mime-type unknown" error. Also many DLNA devices are quite picky about the stream and may fail to play it for several reasons (e.g. URL too long, invalid format). A workaround is to use a proxy that will in turn stream a compatible file to the problem device.
+Most speakers play the stream from YTube music player directly. This is the case for a Google Nest Mini with a current `yt-dlp` and Node.js (see *Requirements*). **The proxy is optional: if your speaker plays fine, leave `proxy_path` and `proxy_url` empty.**
+
+Some media_players have issues playing the forwarded streams. E.g. Sonos speakers return a "mime-type unknown" error, and many DLNA devices are picky about the stream (URL too long, invalid format). On Google Cast speakers the symptom is `Failed to cast media` in the Home Assistant log. A workaround is to use a proxy that streams a compatible file to the problem device.
 
 ### Method 1: Built-in proxy
-YTube music player provides a simple built-in proxy functionality where it will download the current track and place it in a local folder (e.g. `/config/www`) and forward a predefined url pointing to that downloaded track to the target media_player. 
+The track is downloaded by `yt-dlp` into a local folder (e.g. `/config/www`) and a predefined URL pointing to that file is sent to the target media_player.
 
-**Update 01/2022**: Playback using the proxy is currently flawed. YouTube Music reduced the download speed to something close to real-time. The solution below relied on a fast download and thus won't work any more (will take ~3min to buffer the song before it can be played). 
+As the track has to be downloaded first, playback starts after about 10 seconds on a Raspberry Pi 4 (mostly the time `yt-dlp` needs to get the audio address). Only use it if the direct playback does not work.
 
-This feature can be activated by providing two settings:
-1) `proxy_path` | This is the local folder, that the component is using to STORE the file. 
-The easiest way it to provide your www folder. Be aware: If you're using a docker image (or HassOS) that the component looks from INSIDE the image.
-So for most users the path will be `/config/www`
-2) `proxy_url` | The path will be send to your Sonos speaker. So typically this should be something like `http://192.168.1.xxx:8123/local`. Please note that https will only work if you have a valid ssl-certificat, otherwise the Sonos will not connect. 
+It is activated by two settings:
+1) `proxy_path` | The local folder that the component uses to STORE the file. Be aware: if you're using a docker image (or HassOS), the component looks from INSIDE the image. For most users the path is `/config/www`. The folder must exist before Home Assistant starts.
+2) `proxy_url` | The address sent to your speaker, typically `http://192.168.1.xxx:8123/local`. Please note that https only works with a valid SSL certificate, otherwise the speaker will not connect.
 
-You can also use a dedicated server, if you don't want to use homeassistant as http server, or you have some special SSL setup.
-If you're running docker anyway you could try `docker run --restart=always --name nginx-ytube-proxy -p 8080:80 -v /config/www:/usr/share/nginx/html:ro -d nginx`
-This will spin up server on port 8080 that serves `/config/www` so your `proxy_url` would have to be `http://192.168.1.xxx:8080`.
+To switch the proxy off again, enter a single space in both fields (the Home Assistant form restores the previous value when a field is left empty).
 
-You can use this also with other speakers, but it will in general add some lack as the component has to download the track before it will start the playback. So if you don't need it: don't use it. If you have further question or if this is working for you please provide some feedback at https://github.com/KoljaWindeler/ytube_music_player/issues/38 as I can't test this on my own easily. Thanks!
+You can also use a dedicated server if you don't want to use Home Assistant as http server, or you have a special SSL setup. If you're running docker anyway you could try `docker run --restart=always --name nginx-ytube-proxy -p 8080:80 -v /config/www:/usr/share/nginx/html:ro -d nginx`. This spins up a server on port 8080 that serves `/config/www`, so your `proxy_url` would be `http://192.168.1.xxx:8080`.
 
 ### Method 2: OwnTone server as proxy
 [OwnTone server](https://owntone.github.io/owntone-server/) through the [OwnTone HA integration](https://www.home-assistant.io/integrations/forked_daapd) is able to play the stream provided by YTube music player and can output the stream to either OwnTone server configured targets (by default it should detect DLNA and AirPlay devices on the network) or serve the stream as a file `http://SERVER_ADDRESS:3689/stream.mp3` in real-time.
@@ -522,4 +534,4 @@ Not yet tested, but should work in general. Please create two entities via the C
 
 ## Credits
 
-This is based on the gmusic mediaplayer of tprelog (https://github.com/tprelog/HomeAssistant-gmusic_player), ytmusicapi (https://github.com/sigma67/ytmusicapi) and pytube (https://github.com/nficano/pytube). This project is not supported nor endorsed by Google. Its aim is not the abuse of the service but the one to improve the access to it. The maintainers are not responsible for misuse.
+This is based on the gmusic mediaplayer of tprelog (https://github.com/tprelog/HomeAssistant-gmusic_player), ytmusicapi (https://github.com/sigma67/ytmusicapi),  pytube (https://github.com/nficano/pytube), pytubefix and yt-dlp (https://github.com/yt-dlp/yt-dlp).. This project is not supported nor endorsed by Google. Its aim is not the abuse of the service but the one to improve the access to it. The maintainers are not responsible for misuse.
