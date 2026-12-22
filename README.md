@@ -19,23 +19,6 @@ This integration will show up in homeassistant as media_player + (optional) sens
 - Keeps auto_playing as long as it is turned on
 - On the fly change of the remove_player (playlist will stay the same, and position in track will be submitted to next player)
 
-# Overview / Step - by - step guide
-
-1. Initial setup: [Videotutorial](https://www.youtube.com/watch?v=_UQv7fc3h5s)
-- (required) install the component via HACS [see Installation](#installation-via-hacs)
-- (required) configure the component via config flow, see details for the [see Setup](#setup)
-
-you can now use it via the media browser and the default mediaplayer card, but please read on ... 
-
-2. Mini-media-player [Videotutorial](https://www.youtube.com/watch?v=YccSsBr3Tag)
-- (highly recommended) install the mini-media-player and use [see shortcut buttons](#shortcuts) 
-3. (optional for mpd / sonos) install the automation to fix [see auto-advancing](#mpd-fix)
-4. (optional) install [automations](#Automations)
-
-if you find a bug, or want some extra informations
-
-6. (debug) enable [debug info](#debug-information)
-
 ## Installation via Marketplace
 
 open Settings → Marketplace and add this repository as a custom repository
@@ -53,56 +36,73 @@ The integration installs these Python packages by itself at the first start (whi
 - **A track takes about 10 s to start** after changing the song: this is the time `yt-dlp` and Node.js need to get the audio address on a Raspberry Pi 4.
 - **Error messages**: they are written on one line in the log. Enable debug logging (`logger.set_level` for `custom_components.ytube_music_player.media_player`) for the full details.
 
-
 # Setup
 Go to Settings -> Devices -> "Add integration" -> "YouTube Music Player"
    If the integration didn't show up in the list please REFRESH the page
 
-For the installation you need an Oauth token from google. Here is how you create it:
+# Browser Authentication Guide
 
-Open the provided link during the config flow. if this is the first time you use a google developer account you won't have project. So click "create project" in the upper right corner
-<img width="2864" height="1069" alt="Image" src="https://github.com/user-attachments/assets/d63cf24c-586f-4068-ba4b-382b60ac8d2d" />
+## ⚠️ IMPORTANT: OAuth is Currently Broken
 
-call it what ever you want .. it is just visible for you
-<img width="2864" height="1069" alt="Image" src="https://github.com/user-attachments/assets/ce4683cb-2ef6-4144-b19f-763aa668d68f" />
+As of November 2024, OAuth authentication for YouTube Music is experiencing widespread issues due to server-side changes by Google/YouTube. Many users report HTTP 400 "Bad Request" errors even with valid OAuth credentials. This is a known issue tracked in ytmusicapi repository (issues #676, #682).
 
-once created you need to cofigure the consent screen, again in the upper right corner
-<img width="2864" height="1069" alt="Image" src="https://github.com/user-attachments/assets/2251ddc2-d549-4349-8524-225647c3b6d2" />
+**The recommended solution is to use browser-based authentication instead.**
 
-click get-started and follow the process
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/657f6d3d-1650-43f7-ab5a-71ff96e5835d" />
+## Why Browser Authentication?
 
-again .. names won't matter
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/6015ad6e-6e08-4513-add5-a693900e1e1e" />
+- **Works reliably** - Not affected by OAuth server-side issues
+- **Simple to set up** - Just extract headers from your browser
+- **Long-lasting** - Browser cookies remain valid for months when created in a private/incognito session
 
-likely you will also be able to have an external project
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/22db2918-9145-4950-82f7-3e453885bec7" />
+## How to Set Up Browser Authentication
 
-done
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/1b42d487-0678-4872-a103-bbc494c93aa9" />
+### Step 1: Extract Browser Headers
 
-now you can create the oauth data
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/8e171d77-adc5-42b6-be04-f60faac9c549" />
+Follow the official ytmusicapi guide:
+https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html
 
-click create client
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/5b9f05ae-5e76-493e-9f76-a6b3ac3e0234" />
+Quick summary:
+1. Open YouTube Music in a **private/incognito** browser window
+2. Log in to your account
+3. Open Developer Tools (F12)
+4. Go to Network tab
+5. Refresh the page and look for a request to `music.youtube.com`
+6. Copy the request headers (specifically the Cookie header)
 
-select TV
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/1313b4fc-4301-4a8b-b69a-3f0904f07da8" />
+### Step 2: Create Header File
 
-again .. names don't matter .. note down the data from the next screenshot .. those are the data that you need for homeassistant in a second but keep following the process here or you will end up with an error
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/c43d3eed-c67f-4147-94dd-9c8bd5eb797c" />
+The ytmusicapi documentation provides a tool to help you create the header file from your browser cookies. Run:
 
-go to audiance and add a testuser -> add user
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/12a65dfd-79c9-4a9e-8634-85ca43b36439" />
+```bash
+ytmusicapi browser
+```
 
-add your googleaccount
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/16aa1785-34ad-41b9-9154-4c45896a8212" />
+This will guide you through pasting your headers and save them to `oauth.json` (or you can specify a custom path).
 
-make sure that it is listed ... 
-<img width="2864" height="1328" alt="Image" src="https://github.com/user-attachments/assets/ca814f86-acd1-4829-ae4a-223a15869393" />
+### Step 3: Configure Home Assistant Integration
 
-now you can continue with the oauth data in the next step in homeassistant
+1. **Delete the existing integration** if you have one with OAuth errors
+   - Go to Settings → Devices & Services
+   - Find "YouTube Music Player"
+   - Click the three dots and select "Delete"
+
+2. **Add the integration again**
+   - Go to Settings → Devices & Services → "+ Add Integration"
+   - Search for "YouTube Music Player"
+
+3. **Skip OAuth setup**
+   - On the first screen, **UNCHECK** "Renew OAuth credentials"
+   - Continue to the finish screen
+
+4. **Specify your header file path**
+   - Enter the path to the header file you created in Step 2
+   - Default location: `/config/.storage/ytube_music_player_auth_header_<entity_name>.json`
+   - Or use a custom path if you saved it elsewhere
+
+5. **Complete setup**
+   - Select your output devices
+   - Configure any advanced options
+   - Save
 
 ## Installation went fine, what now?
 At this point you should have a new entity called `media_player.ytube_music_player` (or similar if you've changed the name). Open the media_browser, make sure this new media_player is selected (lower right corner). You'll see an overview of differnt types like playlists / albums etc. Go, open a section and click play on one of those items.
