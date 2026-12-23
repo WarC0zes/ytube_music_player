@@ -19,5 +19,5 @@
     "nodejs-wheel-binaries>=24.11.1",
     "integrationhelper==0.2.2"
   ],
-  "version": "20261219.01"
+  "version": "20261223.01"
 }
