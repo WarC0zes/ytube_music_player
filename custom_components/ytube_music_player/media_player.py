@@ -49,7 +49,7 @@ import pytubefix, re
 
 _LOGGER = logging.getLogger(__name__)
 _YTDLP_VERSION = getattr(getattr(yt_dlp, "version", None), "__version__", None) if yt_dlp else None
-_LOGGER.debug("media_player.py loaded, build 20261218.11, yt-dlp version: %s", _YTDLP_VERSION)
+_LOGGER.debug("media_player.py loaded, build 20261223.01, yt-dlp version: %s", _YTDLP_VERSION)
 try:
 	# YouTube shut the android_vr client down on 2026-08-17: older yt-dlp releases still use it and get 403
 	if _YTDLP_VERSION and tuple(int(x) for x in _YTDLP_VERSION.split(".")[:3]) < (2026, 8, 19):
@@ -1739,11 +1739,17 @@ class yTubeMusicComponent(MediaPlayerEntity):
 			with yt_dlp.YoutubeDL(opts) as ydl:
 				info = ydl.extract_info("https://www.youtube.com/watch?v=" + videoId, download=False)
 				if not info:
-					return "", {}
-				return info.get('url', ""), dict(info.get('http_headers') or {})
+					return "", {}, None
+				return info.get('url', ""), dict(info.get('http_headers') or {}), info.get('available_at')
 
 		try:
-			_url, _headers = await self.hass.async_add_executor_job(_extract)
+			_url, _headers, _available_at = await self.hass.async_add_executor_job(_extract)
+			# googlevideo answers 403 until 'available_at' (YouTube plays a pre-roll ad window first).
+			# On a slow machine the extraction itself takes longer than that, so usually no wait is needed.
+			_wait = (_available_at or 0) - datetime.datetime.now().timestamp()
+			if _url != "" and _wait > 0:
+				self.log_me('debug', "- the url is valid in %.1f s, waiting" % _wait)
+				await asyncio.sleep(min(_wait + 0.5, 15))
 			self._stream_headers = _headers
 			self._stream_headers_url = _url
 		except Exception as err:
