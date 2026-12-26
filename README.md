@@ -534,4 +534,4 @@ Not yet tested, but should work in general. Please create two entities via the C
 
 ## Credits
 
-This is based on the gmusic mediaplayer of tprelog (https://github.com/tprelog/HomeAssistant-gmusic_player), ytmusicapi (https://github.com/sigma67/ytmusicapi),  pytube (https://github.com/nficano/pytube), pytubefix and yt-dlp (https://github.com/yt-dlp/yt-dlp).. This project is not supported nor endorsed by Google. Its aim is not the abuse of the service but the one to improve the access to it. The maintainers are not responsible for misuse.
+This is based on the gmusic mediaplayer of tprelog (https://github.com/tprelog/HomeAssistant-gmusic_player), ytmusicapi (https://github.com/sigma67/ytmusicapi), pytubefix (https://github.com/JuanBindez/pytubefix) and yt-dlp (https://github.com/yt-dlp/yt-dlp).. This project is not supported nor endorsed by Google. Its aim is not the abuse of the service but the one to improve the access to it. The maintainers are not responsible for misuse.
